@@ -139,8 +139,13 @@ _STATE = {
     "engine": None,
     "tracker": None,
     "tracker_err": None,
+    "nlf_tracker": None,
+    "nlf_variant": None,
+    "nlf_err": None,
     "frame_idx": 0,
     "last_rot": np.zeros((64, 3), dtype=np.float32),
+    "last_cam_t": np.array([0.0, 0.0, 4.2], dtype=np.float32),
+    "has_cam_t": False,
     "last_score": 0.0,
     "last_ms": 0.0,
     "last_status": "INIT",
@@ -172,6 +177,41 @@ def _get_tracker():
         _STATE["tracker_err"] = str(e)
         print("[GNM_Body] BlazePose init failed:", e)
         return None
+
+def _get_nlf_tracker(variant="nlf_l"):
+    cur = _STATE["nlf_tracker"]
+    if cur is not None and _STATE["nlf_variant"] == variant:
+        return cur
+    if cur is not None and _STATE["nlf_variant"] != variant:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        _STATE["nlf_tracker"] = None
+        _STATE["nlf_variant"] = None
+        _STATE["nlf_err"] = None
+    if _STATE["nlf_err"] is not None:
+        return None
+    try:
+        wdir = os.path.join(project.folder, "gnm_body_weights")
+        eng = _get_engine()
+        trk = gbr.NLFSMPLTracker(wdir, variant=variant, engine=eng)
+        _STATE["nlf_tracker"] = trk
+        _STATE["nlf_variant"] = variant
+        print(f"[GNM_Body] NLF 3D SMPL loaded ({trk.variant} on {trk.device_name})")
+        return trk
+    except Exception as e:
+        _STATE["nlf_err"] = str(e)
+        print(f"[GNM_Body] NLF ({variant}) unavailable, falling back to BlazePose:", e)
+        return None
+
+def _resolve_media_path(comp):
+    mf = str(comp.par.Mediafile.eval() or "").strip()
+    if not mf:
+        return ""
+    if (":" in mf) or mf.startswith("/") or mf.startswith("\\\\"):
+        return mf
+    return os.path.join(project.folder, mf)
 
 def _read_pars(comp):
     keys = [
@@ -315,11 +355,67 @@ def step():
     expr_vec = _build_expression(eng, comp)
     eng.update_bind_pose(id_vec, expr_vec)
 
-    # 2. Pose Source
+    # 2. Pose Source (NLF-L / NLF-S 3D SMPL CUDA default, BlazePose DML fallback)
     tsrc = comp.par.Tracksource.eval()
+    sync_mode = comp.par.Syncmode.eval() if comp.par.Syncmode is not None else "async"
+    vsrc = comp.par.Videosource.eval()
     stride = max(1, int(comp.par.Trackstride.eval()))
     _STATE["frame_idx"] += 1
     rot = None
+    _STATE["has_cam_t"] = False
+
+    if tsrc in ("nlf_l", "nlf_s"):
+        nlf = _get_nlf_tracker(tsrc)
+        if nlf is None:
+            tsrc = "blazepose"  # graceful fallback if no CUDA GPU or checkpoint
+        else:
+            # 2a. If Movie/File input & Frame-Locked cache exists, read instant 0-lag pose!
+            used_cache = False
+            if vsrc in ("file", "movie") and sync_mode == "framelocked" and not bool(comp.par.Mirror.eval()):
+                mpath = _resolve_media_path(comp)
+                mtop = comp.op("Body_VideoIn/movie_in")
+                fidx = int(round(mtop.index)) if (mtop is not None and hasattr(mtop, "index")) else (_STATE["frame_idx"] - 1)
+                cached = nlf.get_cached_frame(mpath, fidx) if mpath else None
+                if cached is not None:
+                    rot, cam_t, sc = cached
+                    _STATE["last_rot"] = rot
+                    _STATE["last_cam_t"] = cam_t
+                    _STATE["has_cam_t"] = True
+                    _STATE["last_score"] = sc
+                    _STATE["last_ms"] = 0.1
+                    _STATE["last_status"] = f"NLF 3D CACHE (0-LAG F{fidx})"
+                    used_cache = True
+
+            if not used_cache:
+                vtop = comp.op("Body_VideoIn/null_video")
+                rgb = None
+                if vtop is not None and ((_STATE["frame_idx"] % stride) == 0 or _STATE["last_score"] <= 0.0):
+                    arr = vtop.numpyArray(delayed=False)
+                    if arr is not None and arr.size > 0:
+                        rgb = np.clip(arr[::-1, :, :3] * 255.0, 0, 255).astype(np.uint8)
+                        _STATE["last_img_shape"] = rgb.shape[:2]
+
+                sm = float(comp.par.Smoothing.eval())
+                mir = bool(comp.par.Mirror.eval())
+                if sync_mode == "framelocked" and rgb is not None:
+                    rot, cam_t, sc, ms = nlf.track_sync(rgb, eng, fov_y_deg=52.0, mirror=mir, smoothing=sm)
+                    _STATE["last_rot"] = rot
+                    _STATE["last_cam_t"] = cam_t
+                    _STATE["has_cam_t"] = sc > 0.0
+                    _STATE["last_score"] = sc
+                    _STATE["last_ms"] = ms
+                    _STATE["last_status"] = f"{nlf.variant.upper()} 3D SYNC (CUDA)" if sc > 0.0 else "NO BODY DETECTED"
+                else:
+                    rot, cam_t, sc, ms = nlf.step_async(rgb, eng, fov_y_deg=52.0, mirror=mir, smoothing=sm)
+                    _STATE["last_rot"] = rot
+                    _STATE["last_cam_t"] = cam_t
+                    _STATE["has_cam_t"] = sc > 0.0
+                    _STATE["last_score"] = sc
+                    _STATE["last_ms"] = ms
+                    if nlf.bake_running:
+                        _STATE["last_status"] = nlf.bake_status
+                    else:
+                        _STATE["last_status"] = f"{nlf.variant.upper()} 3D ASYNC (60 FPS)" if sc > 0.0 else f"{nlf.variant.upper()} WARMING UP..."
 
     if tsrc == "blazepose":
         if (_STATE["frame_idx"] % stride) == 0 or _STATE["last_score"] <= 0.0:
@@ -358,7 +454,7 @@ def step():
                 rot[ji, 2] = float(ex[ji * 3 + 2][0])
         _STATE["last_status"] = "EXTERNAL CHOP"
         _STATE["last_score"] = 1.0 if (ex is not None and ex.numChans >= 3) else 0.0
-    else:
+    elif tsrc == "manual":
         rot = _manual_rotations(eng, comp)
         _STATE["last_status"] = f"MANUAL ({comp.par.Posepreset.eval().upper()})"
         _STATE["last_score"] = 1.0
@@ -382,25 +478,47 @@ def step():
 
     _apply_hand_curl(eng, rot, float(comp.par.Lhandcurl.eval()), float(comp.par.Rhandcurl.eval()))
 
-    t_root = np.array([
-        float(comp.par.Roottx.eval()),
-        float(comp.par.Rootty.eval()),
-        float(comp.par.Roottz.eval()),
-    ], dtype=np.float32)
+    is_ar_overlay = (comp.par.Viewmode.eval() == "overlay") and _STATE.get("has_cam_t", False)
+    if is_ar_overlay:
+        ct = _STATE["last_cam_t"]
+        t_root = np.array([
+            float(ct[0]) + float(comp.par.Roottx.eval()),
+            float(ct[1]) + float(comp.par.Rootty.eval()),
+            -float(ct[2]) + float(comp.par.Roottz.eval()),
+        ], dtype=np.float32)
+        g_plant = False
+    else:
+        t_root = np.array([
+            float(comp.par.Roottx.eval()),
+            float(comp.par.Rootty.eval()),
+            float(comp.par.Roottz.eval()),
+        ], dtype=np.float32)
+        g_plant = bool(comp.par.Groundplant.eval())
 
     t_fk = time.perf_counter()
-    eng.compute_skin_transforms(rot, t_root, ground_plant=bool(comp.par.Groundplant.eval()))
+    eng.compute_skin_transforms(rot, t_root, ground_plant=g_plant)
     fk_ms = (time.perf_counter() - t_fk) * 1000.0
     _STATE["fk_ms"] = fk_ms
 
-    # Force refresh of downstream script TOPs/CHOPs
-    for rel in ("Body_Tracker/tex_bind", "Body_Tracker/tex_skinmats", "Body_Tracker/ch_telemetry"):
+    # Force refresh of downstream script TOPs/CHOPs & HUD
+    for rel in ("Body_Tracker/tex_bind", "Body_Tracker/tex_skinmats", "Body_Tracker/ch_telemetry", "Body_Render_Stage/hud_body"):
         o = comp.op(rel)
         if o is not None:
             o.cook(force=True)
     rig_sop = comp.op("Body_Rig_POP/rig_script")
     if rig_sop is not None and comp.par.Showrig.eval():
         rig_sop.cook(force=True)
+
+def bake_video_cache():
+    comp = parent.BodyStudio
+    tsrc = comp.par.Tracksource.eval()
+    var = tsrc if tsrc in ("nlf_l", "nlf_s") else "nlf_l"
+    nlf = _get_nlf_tracker(var)
+    if nlf is None:
+        _STATE["last_status"] = "NLF UNAVAILABLE FOR BAKE"
+        return
+    mpath = _resolve_media_path(comp)
+    _STATE["last_status"] = nlf.start_bake_video_cache(mpath, _get_engine(), fov_y_deg=52.0)
 
 def randomize_body():
     _get_engine().randomize_identity(seed=None, strength=0.9)
@@ -432,13 +550,25 @@ def build_gnm_body_studio():
     p.default, p.val = True, True
 
     p = p_ctrl.appendMenu("Tracksource", label="Body Tracking Source")[0]
-    p.menuNames = ["blazepose", "manual", "external"]
+    p.menuNames = ["nlf_l", "nlf_s", "blazepose", "manual", "external"]
     p.menuLabels = [
+        "NLF-L 3D SMPL (CUDA - Default)",
+        "NLF-S 3D SMPL Fast (CUDA)",
         "BlazePose Full (ONNX DirectML)",
         "Manual / Pose Presets",
         "External CHOP / OSC Skeleton",
     ]
-    p.default, p.val = "blazepose", "blazepose"
+    p.default, p.val = "nlf_l", "nlf_l"
+
+    p = p_ctrl.appendMenu("Syncmode", label="Tracking Sync Mode")[0]
+    p.menuNames = ["async", "framelocked"]
+    p.menuLabels = [
+        "Realtime Async (60 FPS TD)",
+        "Frame-Locked (0-Lag Video / Cache)",
+    ]
+    p.default, p.val = "async", "async"
+
+    p_ctrl.appendPulse("Bakevideo", label="Bake Video Cache (NLF Batch)")
 
     p = p_ctrl.appendMenu("Videosource", label="Video Source")[0]
     p.menuNames = ["movie", "webcam"]
@@ -455,10 +585,10 @@ def build_gnm_body_studio():
     p.default, p.val = False, False
 
     p = p_ctrl.appendFloat("Smoothing", label="Pose Smoothing")[0]
-    p.min, p.max, p.normMin, p.normMax, p.default, p.val = 0.0, 0.92, 0.0, 0.9, 0.25, 0.25
+    p.min, p.max, p.normMin, p.normMax, p.default, p.val = 0.0, 0.92, 0.0, 0.9, 0.20, 0.20
 
     p = p_ctrl.appendInt("Trackstride", label="Track Every N Frames")[0]
-    p.min, p.max, p.normMin, p.normMax, p.default, p.val = 1, 6, 1, 4, 2, 2
+    p.min, p.max, p.normMin, p.normMax, p.default, p.val = 1, 6, 1, 4, 1, 1
 
     p = p_ctrl.appendToggle("Groundplant", label="Ground-Plant Feet (y=0)")[0]
     p.default, p.val = True, True
@@ -702,6 +832,9 @@ def build_gnm_body_studio():
         "def onPulse(par):\n"
         "    c = parent.BodyStudio\n"
         "    m = op('body_driver').module\n"
+        "    if par.name == 'Bakevideo':\n"
+        "        m.bake_video_cache()\n"
+        "        return\n"
         "    if par.name == 'Randomizebody':\n"
         "        m.randomize_body()\n"
         "    elif par.name == 'Resetshape':\n"
@@ -851,7 +984,7 @@ def build_gnm_body_studio():
     gl.seq.vec.numBlocks = 1
     gl.par.vec0name = "uColorMode"
     gl.par.vec0type = "float"
-    gl.par.vec0valuex.expr = "1.0 if parent.BodyStudio.par.Viewmode.eval() == 'clay' else (2.0 if parent.BodyStudio.par.Viewmode.eval() == 'chrome' else 0.0)"
+    gl.par.vec0valuex.expr = "1.0 if parent.BodyStudio.par.Viewmode.eval() in ('clay', 'overlay') else (2.0 if parent.BodyStudio.par.Viewmode.eval() == 'chrome' else 0.0)"
 
     nrm = deform.create("normalPOP", "normal_body")
     _set_pos(nrm, 640, -180)
@@ -943,15 +1076,17 @@ def build_gnm_body_studio():
     in_rv = rnd.create("inTOP", "in_video")
     _set_pos(in_rv, 0, -240)
 
-    # Orbit camera aimed at (0, 0.90, 0)
+    # Orbit camera in Studio modes; exact origin (0,0,0) looking -Z in AR Video Overlay mode!
     cam = rnd.create("cameraCOMP", "cam_body")
     _set_pos(cam, 260, 420)
-    cam.par.tx.expr = "math.sin(math.radians(parent.BodyStudio.par.Orbitcam.eval())) * parent.BodyStudio.par.Camdist.eval()"
-    cam.par.tz.expr = "math.cos(math.radians(parent.BodyStudio.par.Orbitcam.eval())) * parent.BodyStudio.par.Camdist.eval()"
-    cam.par.ty.expr = "parent.BodyStudio.par.Camheight.eval()"
-    cam.par.ry.expr = "parent.BodyStudio.par.Orbitcam.eval()"
+    cam.par.tx.expr = "0.0 if parent.BodyStudio.par.Viewmode.eval() == 'overlay' else math.sin(math.radians(parent.BodyStudio.par.Orbitcam.eval())) * parent.BodyStudio.par.Camdist.eval()"
+    cam.par.tz.expr = "0.0 if parent.BodyStudio.par.Viewmode.eval() == 'overlay' else math.cos(math.radians(parent.BodyStudio.par.Orbitcam.eval())) * parent.BodyStudio.par.Camdist.eval()"
+    cam.par.ty.expr = "0.0 if parent.BodyStudio.par.Viewmode.eval() == 'overlay' else parent.BodyStudio.par.Camheight.eval()"
+    cam.par.ry.expr = "0.0 if parent.BodyStudio.par.Viewmode.eval() == 'overlay' else parent.BodyStudio.par.Orbitcam.eval()"
     cam.par.near = 0.05
     cam.par.far = 40.0
+    if hasattr(cam.par, "viewanglemethod"):
+        cam.par.viewanglemethod = "vertfov"
     cam.par.fov = 52.0
 
     # 3-point lighting (balanced for cerulean & clay shaders)
@@ -1075,6 +1210,8 @@ def build_gnm_body_studio():
     mat_fl_line.par.widthnear = 1.2
     # Clean floor grid visibility on render2d (gridSOP -> soptoPOP uses lineMAT)
     g_floor.par.material.expr = "op('mat_floor_line') if parent.BodyStudio.par.Rendermode.eval() == 'render2d' else op('mat_floor')"
+    g_floor.par.display.expr = "0 if parent.BodyStudio.par.Viewmode.eval() == 'overlay' else 1"
+    g_floor.par.render.expr = g_floor.par.display.expr
     # Internal annotate boxes are applied by separate_modules() via MCP/TD annotation API
 
     # Render TOP (linked to Rendermode dome/360)
@@ -1094,11 +1231,17 @@ def build_gnm_body_studio():
     bg.par.resolutionw, bg.par.resolutionh = 1280, 720
     bg.par.colorr, bg.par.colorg, bg.par.colorb, bg.par.alpha = 0.03, 0.045, 0.07, 1.0
 
+    # Composite letterboxed input video over dark obsidian bg so portrait videos have opaque dark pillarboxes
+    vid_bg = rnd.create("overTOP", "vid_on_bg")
+    _set_pos(vid_bg, 920, -180)
+    vid_bg.inputConnectors[0].connect(in_rv)
+    vid_bg.inputConnectors[1].connect(bg)
+
     # Switch background (dark studio vs live video)
     sw_bg = rnd.create("switchTOP", "sw_bg")
     _set_pos(sw_bg, 1120, -140)
     sw_bg.inputConnectors[0].connect(bg)
-    sw_bg.inputConnectors[1].connect(in_rv)
+    sw_bg.inputConnectors[1].connect(vid_bg)
     sw_bg.par.index.expr = "1 if parent.BodyStudio.par.Viewmode.eval() == 'overlay' else 0"
 
     # Level opacity for overlay blend

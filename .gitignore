@@ -55,3 +55,6 @@ TouchDesigner/gnm_body_weights/
 TouchDesigner/gnm_body_assets/*.npy
 TouchDesigner/gnm_body_assets/*.tif
 TouchDesigner/gnm_body_assets/*.ply
+TouchDesigner/venv_cuda/
+TouchDesigner/renders/
+TouchDesigner/GNM_POP_Studio_v1.toe

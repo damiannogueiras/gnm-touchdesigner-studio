@@ -3,7 +3,7 @@
 # 2) Downloads YuNet face detector (230 KB) if missing
 # 3) Builds GPU POP Head assets (gnm_base.ply, gnm_morphs.npy, gnm_meta.npy, gnm_solver_data.npz)
 # 4) Builds 14,400-strand GPU POP Hair root & clumping tables
-# 5) Downloads Google GNM Body v4 weights (gnm_body.npz) + MediaPipe BlazePose Full ONNX (Apache 2.0)
+# 5) Downloads Google GNM Body v4 weights (gnm_body.npz), NLF-L/NLF-S 3D SMPL TorchScript (CUDA), and MediaPipe BlazePose Full ONNX (fallback)
 # 6) Builds GPU POP Body assets (gnm_body_base.ply, lossless float32 skinning & meta tables)
 
 param(
@@ -47,10 +47,12 @@ Write-Host "[3/6] Generating TouchDesigner POP GPU Head assets from GNM v4 OpenX
 Write-Host "[4/6] Generating 14,400-strand GPU POP hair root & clumping tables ..."
 & $PythonExe (Join-Path $TdDir "build_hair_assets.py")
 
-Write-Host "[5/6] Ensuring Google GNM Body v4 (gnm_body.npz) + BlazePose Full ONNX (Apache 2.0) in $BodyWeightsDir ..."
+Write-Host "[5/6] Ensuring Google GNM Body v4 (gnm_body.npz), NLF-L/S 3D SMPL (CUDA), and BlazePose Full ONNX in $BodyWeightsDir ..."
 New-Item -ItemType Directory -Force -Path $BodyWeightsDir | Out-Null
 $bodyDownloads = @(
     @{ Name = "gnm_body.npz"; Url = "https://huggingface.co/google/gnm-v4/resolve/main/v4_0/gnm_body.npz" },
+    @{ Name = "nlf_l_multi_0.3.2.torchscript"; Url = "https://github.com/isarandi/nlf/releases/download/v0.3.2/nlf_l_multi_0.3.2.torchscript" },
+    @{ Name = "nlf_s_multi_0.2.2.torchscript"; Url = "https://github.com/isarandi/nlf/releases/download/v0.2.2/nlf_s_multi_0.2.2.torchscript" },
     @{ Name = "pose_detection.onnx"; Url = "https://huggingface.co/unity/inference-engine-blaze-pose/resolve/main/models/pose_detection.onnx" },
     @{ Name = "pose_landmarks_detector_full.onnx"; Url = "https://huggingface.co/unity/inference-engine-blaze-pose/resolve/main/models/pose_landmarks_detector_full.onnx" },
     @{ Name = "anchors.csv"; Url = "https://huggingface.co/unity/inference-engine-blaze-pose/resolve/main/data/anchors.csv" }
@@ -67,4 +69,4 @@ Write-Host "[6/6] Generating TouchDesigner POP GPU Body assets (37,105 verts / 8
 & $PythonExe (Join-Path $TdDir "build_gnm_body_assets.py")
 
 Write-Host ""
-Write-Host "Setup complete! Open TouchDesigner/GNM_POP_Studio_v1.7.toe in TouchDesigner 2025+ (includes GNM Head + GNM Body + Hair + Particles + TDMCP v1.2.0)."
+Write-Host "Setup complete! Open TouchDesigner/GNM_POP_Studio_v1.9.toe in TouchDesigner 2025+ (includes GNM Head + GNM Body + NLF-L/S 3D SMPL CUDA + Hair + Particles + TDMCP v1.2.0)."
