@@ -99,7 +99,7 @@ then open TouchDesigner/GNM_POP_Studio_v1.9.toe and verify via TDMCP that
 /project1/GNM_Body_Studio runs at 60 FPS with NLF-L 3D SMPL (CUDA) and 0 errors.
 ```
 
-### Option B: Manual 2-Step Setup in PowerShell
+### Option B.1: Manual 2-Step Setup in PowerShell
 ```powershell
 # 1. Clone the repository
 git clone https://github.com/tolchx/gnm-touchdesigner-studio.git
@@ -108,6 +108,22 @@ cd gnm-touchdesigner-studio
 # 2. Run the unified setup script (Head + Hair RTX + Body v4 + NLF-L/S + BlazePose fallback)
 powershell -ExecutionPolicy Bypass -File .\TouchDesigner\setup_td.ps1
 ```
+
+### Option B.2: Manual macOS with Apple Silicon
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/tolchx/gnm-touchdesigner-studio.git
+cd gnm-touchdesigner-studio
+
+# Virtual environment venvTD311, with Python 3.11, numpy y opencv-python
+
+./TouchDesigner/setup_td_macos.sh
+```
+
+The script checks ONNX Runtime/CoreML, downloads YuNet, GNM Body v4, and BlazePose, and generates the head, hair, and body assets required by the project. NLF-L/S requires CUDA and is not available on Apple Silicon.
+
+> Body tracking must use **BlazePose**.
 
 ### 3. Open the Ready-to-Run `.toe`
 - **Fastest (recommended):** Open **`TouchDesigner/GNM_POP_Studio_v1.9.toe`** directly in **TouchDesigner 2025+**. Both `/project1/GNM_POP_Studio` (Head) and `/project1/GNM_Body_Studio` (Body with **NLF-L 3D SMPL** default) start running immediately on synthetic demo media with **TDMCP `v1.2.0`** pre-installed and all paths portable via `project.folder`.
